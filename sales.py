@@ -295,6 +295,35 @@ async def writer_loop() -> None:
             await asyncio.sleep(5)
 
 
+def _db_delete(table: str, pk_value) -> None:
+    pk = TABLE_PK[table]
+    core.supabase.table(table).delete().eq(pk, pk_value).execute()
+
+
+async def delete_reservation(res_id: int) -> Optional[str]:
+    """رزرو را کامل حذف می‌کند (حافظه + دیتابیس). اگر به آیتمِ واقعیِ جوین اجباری متصل باشد
+    (status=active و item_id دارد)، همان آیتم هم حذف می‌شود تا جوین اجباری بلافاصله متوقف شود.
+    در موفقیت None و در صورت خطای دیتابیس، متن خطا برمی‌گرداند (حذف از حافظه در هر حال انجام شده)."""
+    res = RES.get(res_id)
+    if res is None:
+        return None
+    item_id = res.get("item_id")
+    RES.pop(res_id, None)
+    _DIRTY.pop(("sale_reservations", res_id), None)
+    error = None
+    try:
+        await asyncio.to_thread(_db_delete, "sale_reservations", res_id)
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)
+        logger.error("حذف رزرو %s از دیتابیس ناموفق بود: %s", res_id, exc, exc_info=exc)
+    if item_id:
+        try:
+            await core.remove_item_by_id(item_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("حذف آیتمِ متصل به رزرو %s ناموفق بود: %s", res_id, exc, exc_info=exc)
+    return error
+
+
 def _db_select_all(table: str) -> list:
     rows: list = []
     start = 0
@@ -2014,16 +2043,58 @@ async def sale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if not rows:
             await show("📅 هیچ رزرو بازی وجود ندارد.", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="sale_open")]]))
             return
-        lines = ["📅 <b>رزروهای باز</b>", ""]
+        buttons = []
         for r in rows[:25]:
-            lines.append(
-                f"• {TYPE_LABEL[res_kind(r)]} — {fa_day_full(r['day'])} — {res_duration(r)} — {user_label(r['user_id'])}\n"
-                f"   {STATUS_LABEL.get(r['status'], r['status'])}"
-                + (f" — {e(r['chat_title'])}" if r.get("chat_title") else "")
+            label = (
+                f"{TYPE_LABEL[res_kind(r)]} {fa_day_full(r['day'])} — {STATUS_LABEL.get(r['status'], r['status'])}"
             )
+            buttons.append([InlineKeyboardButton(label, callback_data=f"sale_resview_{r['id']}")])
+        text = "📅 <b>رزروهای باز</b>\n\nروی هر رزرو بزنید تا جزئیات و گزینه‌ی حذف را ببینید."
         if len(rows) > 25:
-            lines.append(f"\nو {len(rows) - 25} مورد دیگر…")
-        await show("\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="sale_open")]]))
+            text += f"\n\nو {len(rows) - 25} مورد دیگر…"
+        buttons.append([InlineKeyboardButton("🔙 بازگشت", callback_data="sale_open")])
+        await show(text, InlineKeyboardMarkup(buttons))
+
+    elif data.startswith("sale_resview_"):
+        rid = int(data[len("sale_resview_"):])
+        r = RES.get(rid)
+        if r is None:
+            await show(
+                "این رزرو دیگر وجود ندارد (احتمالاً قبلاً حذف شده).",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="sale_list")]]),
+            )
+            return
+        text = (
+            f"{TYPE_LABEL[res_kind(r)]} — {fa_day_full(r['day'])} — {res_duration(r)}\n"
+            f"👤 خریدار: {user_label(r['user_id'])}\n"
+            f"📌 وضعیت: {STATUS_LABEL.get(r['status'], r['status'])}\n"
+            + (f"💬 چت: {e(r['chat_title'])}\n" if r.get("chat_title") else "")
+            + f"💰 مبلغ: {to_fa(r['amount'])} تومان"
+        )
+        buttons = [
+            [InlineKeyboardButton("🗑 حذف کردن", callback_data=f"sale_resdel_{rid}", style="danger")],
+            [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="sale_list")],
+        ]
+        await show(text, InlineKeyboardMarkup(buttons))
+
+    elif data.startswith("sale_resdel_"):
+        rid = int(data[len("sale_resdel_"):])
+        r = RES.get(rid)
+        if r is None:
+            await show(
+                "این رزرو قبلاً حذف شده بود.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="sale_list")]]),
+            )
+            return
+        summary = f"{TYPE_LABEL[res_kind(r)]} — {fa_day_full(r['day'])} — {user_label(r['user_id'])}"
+        was_active_item = bool(r.get("item_id"))
+        error = await delete_reservation(rid)
+        text = f"🗑 <b>رزرو حذف شد.</b>\n{summary}"
+        if was_active_item:
+            text += "\n\n⛔️ آیتم متصل به این رزرو هم از جوین اجباری برداشته شد."
+        if error:
+            text += f"\n\n⚠️ حذف از دیتابیس ناموفق بود (در حافظه حذف شد، تا ری‌استارت سرور ممکن است برگردد):\n<code>{e(error[:200])}</code>"
+        await show(text, InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="sale_list")]]))
 
 
 def _is_skip(text: str) -> bool:
